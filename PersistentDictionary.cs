@@ -3,10 +3,11 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Dynamic;
 using System.IO;
+using System.Text;
 
-namespace Dictionary
+namespace DictionaryLibrary
 {
-    class PersistentDictionary<TKey,TValue> : IDictionary<TKey,TValue>, IEnumerator<TKey>, IDisposable
+    public class PersistentDictionary<TKey,TValue> : IDictionary<TKey,TValue>, IEnumerator<TKey>, IDisposable
     {
         // Create a dictionary of key, value pairs that is actually a file
         // Need to consider locking as read and writes may conflict
@@ -52,7 +53,7 @@ namespace Dictionary
         private UInt16 _size = 0;       // number of elements
         private UInt16 _pointer = 0;    // pointer to current element
         private UInt16 _data = 4;       // pointer to start of data area
-        private int _cursor;
+        private int _cursor = -1;
         private bool _disposedValue;
 
         #endregion
@@ -257,7 +258,7 @@ namespace Dictionary
 
                         if (valueParameterType == typeof(string))
                         {
-                            int l = (UInt16)Convert.ToString(value).Length;
+                            int l = Encoding.UTF8.GetByteCount(Convert.ToString(value));
                             length = length + LEB128.Size(l) + l;
                          }
 
@@ -340,6 +341,11 @@ namespace Dictionary
 
             lock (_lockObject)
             {
+                if (ContainsKey(key))
+                {
+                    throw new ArgumentException("An item with the same key has already been added.", nameof(key));
+                }
+
                 Type keyParameterType = typeof(TKey);
                 Type ValueParameterType = typeof(TValue);
 
@@ -361,12 +367,13 @@ namespace Dictionary
 
                 if (ValueParameterType == typeof(string))
                 {
-                    UInt16 length = (UInt16)Convert.ToString(value).Length;
+                    int length = Encoding.UTF8.GetByteCount(Convert.ToString(value));
                     offset = offset + LEB128.Size(length) + length; // Includes the byte length parameter
                                                                     // ** need to watch this as can be 2 bytes if length is > 127 characters
                                                                     // ** https://en.wikipedia.org/wiki/LEB128
                 }
 
+                EnsureStorageCapacity(offset);
                 indexWriter.Write((UInt16)offset);
                 indexWriter.Close();
 
@@ -415,6 +422,11 @@ namespace Dictionary
                 TKey key = item.Key;
                 TValue value = item.Value;
 
+                if (ContainsKey(key))
+                {
+                    throw new ArgumentException("An item with the same key has already been added.", nameof(key));
+                }
+
                 Type keyParameterType = typeof(TKey);
                 Type ValueParameterType = typeof(TValue);
 
@@ -436,12 +448,13 @@ namespace Dictionary
 
                 if (ValueParameterType == typeof(string))
                 {
-                    UInt16 length = (UInt16)Convert.ToString(value).Length;
+                    int length = Encoding.UTF8.GetByteCount(Convert.ToString(value));
                     offset = offset + LEB128.Size(length) + length; // Includes the byte length parameter
                                                                     // ** need to watch this as can be 2 bytes if length is > 127 characters
                                                                     // ** https://en.wikipedia.org/wiki/LEB128
                 }
 
+                EnsureStorageCapacity(offset);
                 indexWriter.Write((UInt16)offset);
                 indexWriter.Close();
 
@@ -591,7 +604,6 @@ namespace Dictionary
 
                     binaryReader.BaseStream.Seek(_data + pointer, SeekOrigin.Begin);                                // Move to the correct location in the data file
                     byte flag = binaryReader.ReadByte();
-                    bool match = true;
                     if (keyParameterType == typeof(int))
                     {
                         data = binaryReader.ReadInt32();
@@ -610,14 +622,27 @@ namespace Dictionary
 
         public void CopyTo(KeyValuePair<TKey, TValue>[] array, int arrayIndex)
         {
-            throw new NotImplementedException();
+            if (array == null)
+            {
+                throw new ArgumentNullException(nameof(array));
+            }
+
+            if (arrayIndex < 0 || arrayIndex > array.Length || array.Length - arrayIndex < _size)
+            {
+                throw new ArgumentException("The destination array does not have enough space.", nameof(arrayIndex));
+            }
+
+            for (int i = 0; i < _size; i++)
+            {
+                array[arrayIndex + i] = (KeyValuePair<TKey, TValue>)Read(i);
+            }
         }
 
         object IEnumerator.Current
         {
             get
             {
-                if ((_cursor < 0) || (_cursor == _size))
+                if ((_cursor < 0) || (_cursor >= _size))
                 {
                     throw new InvalidOperationException();
                 }
@@ -632,13 +657,14 @@ namespace Dictionary
         {
             get
             {
-                if ((_cursor < 0) || (_cursor == _size))
+                if ((_cursor < 0) || (_cursor >= _size))
                 {
                     throw new InvalidOperationException();
                 }
                 else
                 {
-                    return ((TKey)Convert.ChangeType(Read(_cursor), typeof(TValue)));
+                    KeyValuePair<TKey, TValue> keyValue = (KeyValuePair<TKey, TValue>)Read(_cursor);
+                    return keyValue.Key;
                 }
             }
         }
@@ -688,7 +714,10 @@ namespace Dictionary
 
         IEnumerator<KeyValuePair<TKey, TValue>> IEnumerable<KeyValuePair<TKey, TValue>>.GetEnumerator()
         {
-            throw new NotImplementedException();
+            for (int cursor = 0; cursor < _size; cursor++)
+            {
+                yield return (KeyValuePair<TKey, TValue>)Read(cursor);
+            }
         }
 
         /// <summary>
@@ -710,12 +739,14 @@ namespace Dictionary
 
         bool IEnumerator.MoveNext()
         {
-            bool moved = false;
-            if (_cursor < _size)
+            if (_cursor + 1 < _size)
             {
-                moved = true;
+                _cursor++;
+                return true;
             }
-            return (moved);
+
+            _cursor = _size;
+            return false;
         }
 
         /// <summary>
@@ -991,8 +1022,27 @@ namespace Dictionary
         // Update -
         // Delete -
 
+        private static void ValidateTypes()
+        {
+            if (typeof(TKey) != typeof(int) || typeof(TValue) != typeof(string))
+            {
+                throw new NotSupportedException("PersistentDictionary currently supports only int keys and string values.");
+            }
+        }
+
+        private void EnsureStorageCapacity(int recordLength, bool addingRecord = true)
+        {
+            if (recordLength < 0 || recordLength > UInt16.MaxValue ||
+                _pointer > UInt16.MaxValue - recordLength ||
+                (addingRecord && _size == UInt16.MaxValue))
+            {
+                throw new InvalidOperationException("The persistent dictionary file has reached its maximum supported size.");
+            }
+        }
+
         private void Open(string path, string filename, bool reset)
         {
+            ValidateTypes();
             string filenamePath = System.IO.Path.Combine(path, filename);
             if ((File.Exists(filenamePath + ".bin") == true) && (reset == false))
             {
@@ -1057,94 +1107,62 @@ namespace Dictionary
         {
             lock (_lockObject)
             {
-                Type keyParameterType = typeof(TKey);
-                Type valueParameterType = typeof(TValue);
+                if (item is not KeyValuePair<TKey, TValue> keyValue)
+                {
+                    throw new ArgumentException("The item must be a key/value pair.", nameof(item));
+                }
 
                 string filenamePath = System.IO.Path.Combine(_path, _name);
+                string value = (string)(object)keyValue.Value;
+                int valueLength = Encoding.UTF8.GetByteCount(value);
+                int offset = 1 + sizeof(int) + LEB128.Size(valueLength) + valueLength;
+                EnsureStorageCapacity(offset);
 
-                // Write the data
-
-                // Appending will only work if the file is deleted and the updates start again
-                // Not sure if this is the best approach.
-                // With strings might have to do the write first and then update the pointer.
-
-                BinaryWriter binaryWriter = new BinaryWriter(new FileStream(filenamePath + ".bin", FileMode.Append));
-
-                int offset = 0;
-                offset = offset + 1;    // Including the flag
-
-                if (keyParameterType == typeof(int))
+                using (BinaryWriter binaryWriter = new BinaryWriter(new FileStream(filenamePath + ".bin", FileMode.Append)))
                 {
-                    offset = offset + 4;
+                    binaryWriter.Write((byte)0);
+                    binaryWriter.Write((int)(object)keyValue.Key);
+                    binaryWriter.Write(value);
                 }
-                else if (keyParameterType == typeof(string))
-                {
-                    int l = (UInt16)Convert.ToString(item).Length;
-                    offset = offset + LEB128.Size(l) + l; 			// Includes the byte length parameter
-                                                                    // ** need to watch this as can be 2 bytes if length is > 127 characters
-                                                                    // ** https://en.wikipedia.org/wiki/LEB128
-                }
-
-                if (valueParameterType == typeof(int))
-                {
-                    offset = offset + 4;
-                }
-                else if (valueParameterType == typeof(string))
-                {
-                    int l = (UInt16)Convert.ToString(item).Length;
-                    offset = offset + LEB128.Size(l) + l;           // Includes the byte length parameter
-                                                                    // ** need to watch this as can be 2 bytes if length is > 127 characters
-                                                                    // ** https://en.wikipedia.org/wiki/LEB128
-
-                    string s = Convert.ToString(item);
-                    binaryWriter.Write(s);
-                }
-
-                byte flag = 0;  // Normal
-                binaryWriter.Write(flag);
-                if (keyParameterType == typeof(string))
-                {
-                    string s = Convert.ToString(item);
-                    binaryWriter.Write(s);
-                }
-
-
-                binaryWriter.Close();
 
                 // Write the header
 
-                binaryWriter = new BinaryWriter(new FileStream(filenamePath + ".bin", FileMode.OpenOrCreate));
-                binaryWriter.Seek(0, SeekOrigin.Begin); // Move to start of the file
-                _size++;
-                binaryWriter.Write(_size);                  // Write the size
-                binaryWriter.Write((UInt16)(_pointer + offset));               // Write the pointer
-                binaryWriter.Close();
-
-                // need to insert the pointer as a new entry in the index
-
-                FileStream stream = new FileStream(filenamePath + ".idx", FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-                BinaryReader indexReader = new BinaryReader(stream);
-                BinaryWriter indexWriter = new BinaryWriter(stream);
-
-                UInt16 position;
-                for (int counter = _size - 1; counter > index; counter--)
+                using (BinaryWriter binaryWriter = new BinaryWriter(new FileStream(filenamePath + ".bin", FileMode.OpenOrCreate)))
                 {
-                    position = (UInt16)((counter - 1) * 4);
-                    indexReader.BaseStream.Seek(position, SeekOrigin.Begin);       // Move to location of the index
-                    UInt16 pointer = indexReader.ReadUInt16();                              // Read the pointer from the index file
-                    UInt16 off = indexReader.ReadUInt16();
-                    position = (UInt16)(counter * 4);
-                    indexWriter.Seek(counter * 4, SeekOrigin.Begin);                        // Move to location of the index
-                    indexWriter.Write(pointer);
-                    indexWriter.Write(off);
+                    binaryWriter.Seek(0, SeekOrigin.Begin);
+                    _size++;
+                    binaryWriter.Write(_size);
+                    _pointer = (UInt16)(_pointer + offset);
+                    binaryWriter.Write(_pointer);
                 }
-                position = (UInt16)(index * 4);
-                indexWriter.Seek(position, SeekOrigin.Begin);                        // Move to location of the index
-                indexWriter.Write(_pointer);
-                indexWriter.Write((UInt16)offset);
-                indexWriter.Close();
-                indexReader.Close();
-                stream.Close();
+
+                List<(UInt16 Pointer, UInt16 Offset)> entries = new List<(UInt16 Pointer, UInt16 Offset)>();
+                using (BinaryReader indexReader = new BinaryReader(new FileStream(filenamePath + ".idx", FileMode.Open)))
+                {
+                    for (int counter = 0; counter < _size - 1; counter++)
+                    {
+                        entries.Add((indexReader.ReadUInt16(), indexReader.ReadUInt16()));
+                    }
+                }
+
+                using (BinaryWriter indexWriter = new BinaryWriter(new FileStream(filenamePath + ".idx", FileMode.Create)))
+                {
+                    UInt16 newPointer = (UInt16)(_pointer - offset);
+                    for (int counter = 0; counter < _size; counter++)
+                    {
+                        if (counter == index)
+                        {
+                            indexWriter.Write(newPointer);
+                            indexWriter.Write((UInt16)offset);
+                        }
+                        else
+                        {
+                            int sourceIndex = counter < index ? counter : counter - 1;
+                            indexWriter.Write(entries[sourceIndex].Pointer);
+                            indexWriter.Write(entries[sourceIndex].Offset);
+                        }
+                    }
+                }
             }
         }   
 
@@ -1233,21 +1251,24 @@ namespace Dictionary
                     UInt16 pointer = indexReader.ReadUInt16();                                              // Read the pointer from the index file
                     int offset = indexReader.ReadUInt16();                                               // Read the length from the index file
                     indexReader.Close();
+                    KeyValuePair<TKey, TValue> existing = (KeyValuePair<TKey, TValue>)Read(index);
+                    int key = (int)(object)existing.Key;
 
                     BinaryWriter binaryWriter = new BinaryWriter(new FileStream(filenamePath + ".bin", FileMode.OpenOrCreate));
-                    int length = 0;
-                    length = length + 1;    // Including the flag
+                    int length = 1 + sizeof(int);
                     if (valueParameterType == typeof(string))
                     {
-                        int l = (UInt16)Convert.ToString(item).Length;
+                        int l = Encoding.UTF8.GetByteCount(Convert.ToString(item));
                         length = length + LEB128.Size(l) + l;  // Includes the byte length parameter
                                                                // ** need to watch this as can be 2 bytes if length is > 127 characters
+                        EnsureStorageCapacity(length, false);
                         if (offset > length)
                         {
                             // If there is space write the data
                             binaryWriter.Seek(_data + pointer, SeekOrigin.Begin);
                             byte flag = 0;
                             binaryWriter.Write(flag);
+                            binaryWriter.Write(key);
                             string s = Convert.ToString(item);
                             binaryWriter.Write(s);
                         }
@@ -1262,7 +1283,7 @@ namespace Dictionary
                             BinaryWriter indexWriter = new BinaryWriter(new FileStream(filenamePath + ".idx", FileMode.Open));
                             indexWriter.Seek(index * 4, SeekOrigin.Begin);   // Get the index pointer
                             indexWriter.Write(_pointer);
-                            // don't re-write the length as this is still the previous gap
+                             indexWriter.Write(length);
                             indexWriter.Close();
 
                             // Write the header
@@ -1282,6 +1303,7 @@ namespace Dictionary
                             binaryWriter = new BinaryWriter(new FileStream(filenamePath + ".bin", FileMode.Append));
                             flag = 0;
                             binaryWriter.Write(flag);
+                             binaryWriter.Write(key);
                             string s = Convert.ToString(item);
                             binaryWriter.Write(s);
                         }
