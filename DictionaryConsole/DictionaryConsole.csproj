@@ -9,7 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\DictionaryLibrary.csproj" />
+    <ProjectReference Include="..\DictionaryLibrary\DictionaryLibrary.csproj" />
   </ItemGroup>
 
 </Project>
